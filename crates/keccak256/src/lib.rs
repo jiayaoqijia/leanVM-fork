@@ -110,8 +110,11 @@ mod single_avx512;
 #[inline]
 pub fn keccak_f(a: &mut [u64; STATE_LANES]) {
     cfg_select! {
-        all(target_arch = "x86_64", target_feature = "avx512f") => single_avx512::permute(a),
-        _ => lanes::permute(a),
+        all(target_arch = "x86_64", target_feature = "avx512f") => {
+            // SAFETY: the build enables avx512f.
+            unsafe { single_avx512::permute(a) }
+        }
+        _ => lanes::scalar::permute::<0>(a),
     }
 }
 

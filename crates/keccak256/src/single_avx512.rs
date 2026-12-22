@@ -158,19 +158,21 @@ const X_MAPS: [[[u64; 8]; 5]; 24] = {
     out
 };
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "avx512f")]
 fn indices(x: &[u64; 8]) -> __m512i {
-    // SAFETY: this module requires AVX-512F, and `x` is 64 readable bytes.
-    unsafe { _mm512_loadu_si512(x.as_ptr().cast()) }
+    let [a, b, c, d, e, f, g, h] = x.map(|x| x as i64);
+    _mm512_set_epi64(h, g, f, e, d, c, b, a)
 }
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "avx512f")]
 fn permute_lanes(v: __m512i, lanes: &[u64; 8]) -> __m512i {
-    // SAFETY: this module requires AVX-512F.
-    unsafe { _mm512_permutexvar_epi64(indices(lanes), v) }
+    _mm512_permutexvar_epi64(indices(lanes), v)
 }
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "avx512f")]
 fn rotate_by(v: __m512i, n: usize) -> __m512i {
     let lanes = [
         (n % 5) as u64,
@@ -185,67 +187,71 @@ fn rotate_by(v: __m512i, n: usize) -> __m512i {
     permute_lanes(v, &lanes)
 }
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "avx512f")]
 fn round<const P: usize>(mut s: [__m512i; 5], rc: u64) -> [__m512i; 5] {
-    // SAFETY: this module requires AVX-512F.
-    unsafe {
-        if P % 6 == 1 {
-            let c: [__m512i; 5] = core::array::from_fn(|k| {
-                let a = _mm512_xor_si512(s[k], rotate_by(s[k], 1));
-                _mm512_ternarylogic_epi64::<0x96>(a, rotate_by(a, 2), rotate_by(s[k], 4))
-            });
-            s = core::array::from_fn(|k| {
-                _mm512_ternarylogic_epi64::<0x96>(s[k], c[(k + 4) % 5], _mm512_rol_epi64::<1>(c[(k + 1) % 5]))
-            });
-        } else {
-            let c = _mm512_ternarylogic_epi64::<0x96>(_mm512_ternarylogic_epi64::<0x96>(s[0], s[1], s[2]), s[3], s[4]);
-            let prev = rotate_by(c, 5 - SCALE[P]);
-            let next = _mm512_rol_epi64::<1>(rotate_by(c, SCALE[P]));
-            s = s.map(|v| _mm512_ternarylogic_epi64::<0x96>(v, prev, next));
-        }
-        s = core::array::from_fn(|k| _mm512_rolv_epi64(s[k], indices(&RHOS[P][k])));
-        let b: [__m512i; 5] = core::array::from_fn(|k| {
-            let map = MAPS[P][k];
-            permute_lanes(s[map.source], &map.lanes)
+    if P % 6 == 1 {
+        let c: [__m512i; 5] = core::array::from_fn(|k| {
+            let a = _mm512_xor_si512(s[k], rotate_by(s[k], 1));
+            _mm512_ternarylogic_epi64::<0x96>(a, rotate_by(a, 2), rotate_by(s[k], 4))
         });
-        let next = (P + 1) % 6;
-        if next == 0 {
-            s = b.map(|v| {
-                _mm512_ternarylogic_epi64::<0xd2>(v, rotate_by(v, SCALE[P + 1]), rotate_by(v, 2 * SCALE[P + 1]))
-            });
-        } else {
-            let neighbor = if next == 1 { 1 } else { 5 - SLOPE[next] };
-            s = core::array::from_fn(|k| {
-                _mm512_ternarylogic_epi64::<0xd2>(b[k], b[(k + neighbor) % 5], b[(k + 2 * neighbor) % 5])
-            });
-        }
-        s[0] = _mm512_xor_si512(s[0], _mm512_maskz_set1_epi64(1, rc as i64));
-        if next > 1 {
-            s = core::array::from_fn(|k| permute_lanes(s[k], &X_MAPS[P][k]));
-        }
-        s
+        s = core::array::from_fn(|k| {
+            _mm512_ternarylogic_epi64::<0x96>(s[k], c[(k + 4) % 5], _mm512_rol_epi64::<1>(c[(k + 1) % 5]))
+        });
+    } else {
+        let c = _mm512_ternarylogic_epi64::<0x96>(_mm512_ternarylogic_epi64::<0x96>(s[0], s[1], s[2]), s[3], s[4]);
+        let prev = rotate_by(c, 5 - SCALE[P]);
+        let next = _mm512_rol_epi64::<1>(rotate_by(c, SCALE[P]));
+        s = s.map(|v| _mm512_ternarylogic_epi64::<0x96>(v, prev, next));
     }
+    s = core::array::from_fn(|k| _mm512_rolv_epi64(s[k], indices(&RHOS[P][k])));
+    let b: [__m512i; 5] = core::array::from_fn(|k| {
+        let map = MAPS[P][k];
+        permute_lanes(s[map.source], &map.lanes)
+    });
+    let next = (P + 1) % 6;
+    if next == 0 {
+        s = b.map(|v| _mm512_ternarylogic_epi64::<0xd2>(v, rotate_by(v, SCALE[P + 1]), rotate_by(v, 2 * SCALE[P + 1])));
+    } else {
+        let neighbor = if next == 1 { 1 } else { 5 - SLOPE[next] };
+        s = core::array::from_fn(|k| {
+            _mm512_ternarylogic_epi64::<0xd2>(b[k], b[(k + neighbor) % 5], b[(k + 2 * neighbor) % 5])
+        });
+    }
+    s[0] = _mm512_xor_si512(s[0], _mm512_maskz_set1_epi64(1, rc as i64));
+    if next > 1 {
+        s = core::array::from_fn(|k| permute_lanes(s[k], &X_MAPS[P][k]));
+    }
+    s
 }
 
 /// A row of five lanes, the vector's top three zero.
-#[inline(always)]
-fn load_row(row: &[u64]) -> __m512i {
-    assert_eq!(row.len(), 5);
-    // SAFETY: this module requires AVX-512F; the mask reads the row's five words and no others.
-    unsafe { _mm512_maskz_loadu_epi64(0x1f, row.as_ptr().cast()) }
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn load_row(row: &[u64; 5]) -> __m512i {
+    let [a, b, c, d, e] = *row;
+    _mm512_set_epi64(0, 0, 0, e as i64, d as i64, c as i64, b as i64, a as i64)
 }
 
 /// The vector's low five lanes over `row`.
-#[inline(always)]
-fn store_row(row: &mut [u64], v: __m512i) {
-    assert_eq!(row.len(), 5);
-    // SAFETY: this module requires AVX-512F; the mask writes the row's five words and no others.
-    unsafe { _mm512_mask_storeu_epi64(row.as_mut_ptr().cast(), 0x1f, v) }
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn store_row(row: &mut [u64; 5], v: __m512i) {
+    let (low, high) = (_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
+    *row = [
+        _mm256_extract_epi64::<0>(low) as u64,
+        _mm256_extract_epi64::<1>(low) as u64,
+        _mm256_extract_epi64::<2>(low) as u64,
+        _mm256_extract_epi64::<3>(low) as u64,
+        _mm256_extract_epi64::<0>(high) as u64,
+    ];
 }
 
 #[inline(never)]
+#[target_feature(enable = "avx512f")]
 pub(super) fn permute(state: &mut [u64; 25]) {
-    let mut s = core::array::from_fn(|i| load_row(&state[5 * i..5 * i + 5]));
+    let rows = state.as_chunks_mut::<5>().0;
+    let mut s = core::array::from_fn(|i| load_row(&rows[i]));
     s = round::<0>(s, super::RC[0]);
     s = round::<1>(s, super::RC[1]);
     s = round::<2>(s, super::RC[2]);
@@ -270,7 +276,7 @@ pub(super) fn permute(state: &mut [u64; 25]) {
     s = round::<21>(s, super::RC[21]);
     s = round::<22>(s, super::RC[22]);
     s = round::<23>(s, super::RC[23]);
-    for (i, &row) in s.iter().enumerate() {
-        store_row(&mut state[5 * i..5 * i + 5], row);
+    for (row, v) in rows.iter_mut().zip(s) {
+        store_row(row, v);
     }
 }
